@@ -8,6 +8,7 @@ import geopandas as gpd
 import pandas as pd
 import sqlite3
 import os
+import zipfile
 import numpy as np
 
 from sklearn.ensemble import RandomForestClassifier
@@ -215,7 +216,39 @@ init_database()
 
 @st.cache_resource
 def load_roads():
-    return ox.load_graphml("data/chennai_roads.graphml")
+
+    os.makedirs("data", exist_ok=True)
+
+    graph_path = "data/chennai_roads.graphml"
+    zip_path = "chennai_roads.zip"
+
+    if not os.path.exists(graph_path):
+
+        if not os.path.exists(zip_path):
+            raise FileNotFoundError(
+                "chennai_roads.zip is missing from the repository."
+            )
+
+        with zipfile.ZipFile(zip_path, "r") as zip_file:
+
+            graph_member = next(
+                (
+                    name for name in zip_file.namelist()
+                    if os.path.basename(name) == "chennai_roads.graphml"
+                ),
+                None
+            )
+
+            if graph_member is None:
+                raise FileNotFoundError(
+                    "chennai_roads.graphml was not found inside the ZIP file."
+                )
+
+            with zip_file.open(graph_member) as source:
+                with open(graph_path, "wb") as target:
+                    target.write(source.read())
+
+    return ox.load_graphml(graph_path)
 
 
 @st.cache_data
