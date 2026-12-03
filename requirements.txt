@@ -1,1 +1,13 @@
 
+streamlit
+osmnx
+folium
+requests
+geopandas
+pandas
+numpy
+scikit-learn
+shapely
+streamlit-folium
+streamlit-autorefresh
+
