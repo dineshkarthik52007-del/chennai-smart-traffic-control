@@ -111,14 +111,13 @@ def init_database():
 
 def save_traffic_history(results, collection_slot, location_name):
     saved_count = 0
-
     observed_at = chennai_now().isoformat(timespec="seconds")
 
     with sqlite3.connect(DATABASE_PATH) as connection:
         for item in results:
             coordinates = item["coordinates"]
             key = str(segment_key(coordinates))
-            road_info = item["road_information"]
+            road_info = item.get("road_information")
 
             if road_info:
                 road_name = road_info["name"]
@@ -202,13 +201,8 @@ def get_history_dataframe():
             subset=["observed_at"]
         ).copy()
 
-        dataframe["recorded_date"] = (
-            dataframe["observed_at"].dt.date
-        )
-
-        dataframe["recorded_hour"] = (
-            dataframe["observed_at"].dt.hour
-        )
+        dataframe["recorded_date"] = dataframe["observed_at"].dt.date
+        dataframe["recorded_hour"] = dataframe["observed_at"].dt.hour
 
     return dataframe
 
@@ -222,21 +216,18 @@ init_database()
 
 @st.cache_resource
 def load_roads():
-
     os.makedirs("data", exist_ok=True)
 
     graph_path = "data/chennai_roads.graphml"
     zip_path = "chennai_roads.zip"
 
     if not os.path.exists(graph_path):
-
         if not os.path.exists(zip_path):
             raise FileNotFoundError(
                 "chennai_roads.zip is missing from the repository."
             )
 
         with zipfile.ZipFile(zip_path, "r") as zip_file:
-
             graph_member = next(
                 (
                     name for name in zip_file.namelist()
@@ -266,9 +257,63 @@ try:
     G = load_roads()
     nodes, edges = convert_roads()
 
+    if edges.crs is None:
+        edges = edges.set_crs("EPSG:4326")
+
 except Exception as error:
     st.error(f"Unable to load Chennai road network: {error}")
     st.stop()
+
+
+# --------------------------------------------------
+# OSM ROAD NAME HELPERS
+# --------------------------------------------------
+
+def osm_tag_text(value):
+    if value is None:
+        return ""
+
+    if isinstance(value, (list, tuple, set)):
+        values = [
+            str(item).strip()
+            for item in value
+            if item is not None and str(item).strip()
+        ]
+        return ", ".join(values)
+
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+
+    return str(value).strip()
+
+
+def get_road_name(road):
+    """
+    Return the best available OSM road name.
+    Supports name, ref, official_name and alt_name.
+    """
+
+    for field in ["name", "ref", "official_name", "alt_name"]:
+        value = osm_tag_text(road.get(field))
+
+        if value:
+            return value
+
+    highway = osm_tag_text(road.get("highway"))
+
+    if highway:
+        return f"Unnamed {highway} road"
+
+    return "Unnamed road"
+
+
+def get_road_type(road):
+    highway = osm_tag_text(road.get("highway"))
+
+    return highway if highway else "Unknown"
 
 
 # --------------------------------------------------
@@ -402,40 +447,55 @@ def get_live_traffic(lat, lon):
 # OPENSTREETMAP ROAD INFORMATION
 # --------------------------------------------------
 
-@st.cache_data(ttl=86400)
 def get_named_roads(lat, lon, distance=1800):
-    try:
-        roads = ox.features_from_point(
-            center_point=(lat, lon),
-            tags={"highway": True},
-            dist=distance
-        )
+    """
+    Get nearby road geometries from the already-loaded Chennai road network.
 
-        if roads.empty:
+    This avoids a separate OSM Overpass features query and does not discard
+    roads just because they have no 'name' tag.
+    """
+
+    try:
+        if edges is None or edges.empty:
             return None
 
-        roads = roads[
-            roads.geometry.notna()
+        road_edges = edges[
+            edges.geometry.notna()
+            & ~edges.geometry.is_empty
         ].copy()
 
-        roads = roads[
-            roads.geometry.geom_type.isin([
+        road_edges = road_edges[
+            road_edges.geometry.geom_type.isin([
                 "LineString",
                 "MultiLineString"
             ])
-        ]
-
-        if "name" not in roads.columns:
-            return None
-
-        roads = roads[
-            roads["name"].notna()
         ].copy()
 
-        if roads.empty:
+        if road_edges.empty:
             return None
 
-        return roads.reset_index(drop=True)
+        metric_crs = road_edges.estimate_utm_crs()
+
+        if metric_crs is None:
+            return None
+
+        roads_metric = road_edges.to_crs(metric_crs)
+
+        center = gpd.GeoSeries(
+            [Point(lon, lat)],
+            crs="EPSG:4326"
+        ).to_crs(metric_crs).iloc[0]
+
+        distances = roads_metric.geometry.distance(center)
+
+        nearby_roads = roads_metric[
+            distances <= distance
+        ].copy()
+
+        if nearby_roads.empty:
+            return None
+
+        return nearby_roads.to_crs("EPSG:4326")
 
     except Exception as error:
         print("OSM road lookup error:", error)
@@ -443,7 +503,7 @@ def get_named_roads(lat, lon, distance=1800):
 
 
 def match_osm_road(segment_coordinates, named_roads):
-    if len(segment_coordinates) < 2:
+    if not segment_coordinates or len(segment_coordinates) < 2:
         return None
 
     if named_roads is None or named_roads.empty:
@@ -467,16 +527,30 @@ def match_osm_road(segment_coordinates, named_roads):
             crs="EPSG:4326"
         ).to_crs(metric_crs).iloc[0]
 
+        valid_geometry = (
+            roads_metric.geometry.notna()
+            & ~roads_metric.geometry.is_empty
+        )
+
+        roads_metric = roads_metric[valid_geometry].copy()
+
+        if roads_metric.empty:
+            return None
+
+        # Distance between each OSM road and the TomTom segment.
         roads_metric["match_distance"] = (
             roads_metric.geometry.distance(segment_metric)
         )
 
+        # Measure how much of each OSM road lies within a small buffer
+        # around the TomTom segment.
+        segment_buffer = segment_metric.buffer(12)
+
         roads_metric["overlap_length"] = (
-            roads_metric.geometry.intersection(
-                segment_metric.buffer(8)
-            ).length
+            roads_metric.geometry.intersection(segment_buffer).length
         )
 
+        # Prefer roads that overlap the TomTom segment, then the nearest.
         roads_metric = roads_metric.sort_values(
             by=["overlap_length", "match_distance"],
             ascending=[False, True]
@@ -486,42 +560,42 @@ def match_osm_road(segment_coordinates, named_roads):
 
         distance = float(best_road["match_distance"])
         overlap_length = float(best_road["overlap_length"])
-
-        road_name = best_road.get("name")
-
-        if isinstance(road_name, list):
-            road_name = ", ".join(str(item) for item in road_name)
-
-        road_name = str(road_name).strip()
         segment_length = float(segment_metric.length)
 
-        if distance <= 8 and overlap_length >= min(
-            15, segment_length * 0.30
-        ):
-            match_status = "Strong geometric match"
-            display_name = road_name
+        road_name = get_road_name(best_road)
+        highway = get_road_type(best_road)
 
-        elif distance <= 20:
+        required_overlap = min(
+            15,
+            max(3, segment_length * 0.30)
+        )
+
+        if distance <= 12 and overlap_length >= required_overlap:
+            match_status = "Strong geometric match"
+
+        elif distance <= 30:
             match_status = "Nearby road - unconfirmed"
-            display_name = f"Nearby named road: {road_name}"
+
+        elif distance <= 60:
+            match_status = "Nearest OSM road - approximate"
 
         else:
-            match_status = "No reliable road-name match"
-            display_name = f"Nearest named road: {road_name}"
-
-        highway = best_road.get("highway", "N/A")
-
-        if isinstance(highway, list):
-            highway = ", ".join(str(item) for item in highway)
+            return None
 
         first_point = segment_coordinates[0]
         last_point = segment_coordinates[-1]
 
         return {
-            "name": display_name,
-            "from": f"{first_point[0]:.5f}, {first_point[1]:.5f}",
-            "to": f"{last_point[0]:.5f}, {last_point[1]:.5f}",
-            "highway": str(highway),
+            "name": road_name,
+            "from": (
+                f"{first_point[0]:.5f}, "
+                f"{first_point[1]:.5f}"
+            ),
+            "to": (
+                f"{last_point[0]:.5f}, "
+                f"{last_point[1]:.5f}"
+            ),
+            "highway": highway,
             "length": segment_length,
             "match_distance": round(distance, 1),
             "overlap_length": round(overlap_length, 1),
@@ -531,6 +605,81 @@ def match_osm_road(segment_coordinates, named_roads):
     except Exception as error:
         print("Road matching error:", error)
         return None
+
+
+# --------------------------------------------------
+# REPAIR OLD HISTORICAL ROAD NAMES
+# --------------------------------------------------
+
+def repair_history_road_names():
+    """
+    Repair older database rows whose road name was unavailable.
+
+    The nearest OSM road edge is found using each saved observation's
+    latitude and longitude.
+    """
+
+    try:
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            old_rows = connection.execute("""
+                SELECT id, latitude, longitude
+                FROM traffic_history
+                WHERE road_name IS NULL
+                   OR TRIM(road_name) = ''
+                   OR road_name = 'Road name unavailable'
+            """).fetchall()
+
+            repaired_count = 0
+
+            for row_id, latitude, longitude in old_rows:
+                if latitude is None or longitude is None:
+                    continue
+
+                try:
+                    nearest = ox.distance.nearest_edges(
+                        G,
+                        X=float(longitude),
+                        Y=float(latitude)
+                    )
+
+                    u, v, key = nearest
+
+                    road_data = G.edges[u, v, key]
+
+                    road_name = get_road_name(road_data)
+                    road_type = get_road_type(road_data)
+
+                    connection.execute("""
+                        UPDATE traffic_history
+                        SET road_name = ?, road_type = ?
+                        WHERE id = ?
+                    """, (
+                        road_name,
+                        road_type,
+                        row_id
+                    ))
+
+                    repaired_count += 1
+
+                except Exception as error:
+                    print(
+                        f"Could not repair road name for record "
+                        f"{row_id}: {error}"
+                    )
+
+            connection.commit()
+
+            if repaired_count:
+                print(
+                    f"Repaired {repaired_count} historical road names."
+                )
+
+    except Exception as error:
+        print("Historical road-name repair error:", error)
+
+
+# Repair old database records after loading the OSM road network.
+repair_history_road_names()
 
 
 # --------------------------------------------------
@@ -575,6 +724,7 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
     try:
         valid_edges = road_edges[
             road_edges.geometry.notna()
+            & ~road_edges.geometry.is_empty
         ].copy()
 
         metric_crs = valid_edges.estimate_utm_crs()
@@ -608,9 +758,9 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
             return []
 
         point_frame["coordinate_key"] = (
-            point_frame.geometry.x.round(4).astype(str)
+            point_frame.geometry.x.round(1).astype(str)
             + "_"
-            + point_frame.geometry.y.round(4).astype(str)
+            + point_frame.geometry.y.round(1).astype(str)
         )
 
         point_frame = point_frame.drop_duplicates(
@@ -619,9 +769,11 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
 
         number_of_points = min(12, len(point_frame))
 
-        selected_points = point_frame.sample(
-            n=number_of_points,
-            random_state=42
+        # Select the 12 nearest road points instead of random points.
+        selected_points = (
+            point_frame
+            .sort_values("distance")
+            .head(number_of_points)
         )
 
         selected_points = selected_points.to_crs("EPSG:4326")
@@ -638,14 +790,18 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
 
 def load_nearby_traffic(center_lat, center_lon, road_edges):
     candidate_points = get_nearby_road_points(
-        center_lat, center_lon, road_edges
+        center_lat,
+        center_lon,
+        road_edges
     )
 
     results = []
     seen_segments = set()
 
     named_roads = get_named_roads(
-        center_lat, center_lon, 1800
+        center_lat,
+        center_lon,
+        1800
     )
 
     checked_count = 0
@@ -655,7 +811,8 @@ def load_nearby_traffic(center_lat, center_lon, road_edges):
         checked_count += 1
 
         traffic_data = get_live_traffic(
-            point_lat, point_lon
+            point_lat,
+            point_lon
         )
 
         if not traffic_data["success"]:
@@ -679,11 +836,13 @@ def load_nearby_traffic(center_lat, center_lon, road_edges):
         free_flow = traffic_data["free_flow_speed"]
 
         congestion, color, marker, ratio = classify_traffic(
-            current, free_flow
+            current,
+            free_flow
         )
 
         road_info = match_osm_road(
-            coordinates, named_roads
+            coordinates,
+            named_roads
         )
 
         results.append({
@@ -829,7 +988,10 @@ def build_live_ml_inputs(
         if congestion not in ["Heavy", "Moderate", "Low"]:
             return
 
-        key = str(segment_key(coordinates)) if coordinates else road_label
+        key = (
+            str(segment_key(coordinates))
+            if coordinates else road_label
+        )
 
         if road_information:
             road_name = road_information["name"]
@@ -936,7 +1098,6 @@ def calculate_smart_routes(
         )
 
     history = get_history_dataframe()
-
     matched_segments = 0
 
     if not history.empty:
@@ -975,7 +1136,6 @@ def calculate_smart_routes(
                 )
 
                 u, v, key = edge
-
                 edge_data = graph[u][v][key]
 
                 multiplier = {
@@ -1035,11 +1195,15 @@ def calculate_smart_routes(
         )
 
     shortest_coordinates, shortest_distance = get_route_coordinates(
-        graph, shortest_route, "length"
+        graph,
+        shortest_route,
+        "length"
     )
 
     smart_coordinates, smart_distance = get_route_coordinates(
-        graph, smart_route, "traffic_weight"
+        graph,
+        smart_route,
+        "traffic_weight"
     )
 
     return {
@@ -1119,7 +1283,6 @@ if st.sidebar.button(
 st.sidebar.divider()
 st.sidebar.title("⏱️ Traffic Analysis")
 
-# Use Chennai local date and hour, not the server's local time.
 ist_now = chennai_now()
 today = ist_now.date()
 
@@ -1204,7 +1367,8 @@ if traffic["success"]:
         named_roads = get_named_roads(lat, lon, 1800)
 
         road_information = match_osm_road(
-            segment_coordinates, named_roads
+            segment_coordinates,
+            named_roads
         )
 
 
@@ -1223,7 +1387,9 @@ should_collect = (
 if should_collect:
     with st.spinner("Automatically collecting live traffic..."):
         auto_results, auto_checked, auto_failed = load_nearby_traffic(
-            lat, lon, edges
+            lat,
+            lon,
+            edges
         )
 
         collection_slot = now.replace(
@@ -1246,7 +1412,8 @@ if should_collect:
         st.session_state.nearby_failed_count = auto_failed
 
         st.session_state.nearby_loaded_location = (
-            round(lat, 5), round(lon, 5)
+            round(lat, 5),
+            round(lon, 5)
         )
 
 
@@ -1268,7 +1435,9 @@ if st.button(
 ):
     with st.spinner("Checking nearby roads with TomTom..."):
         results, checked, failed = load_nearby_traffic(
-            lat, lon, edges
+            lat,
+            lon,
+            edges
         )
 
         st.session_state.nearby_traffic_results = results
@@ -1276,7 +1445,8 @@ if st.button(
         st.session_state.nearby_failed_count = failed
 
         st.session_state.nearby_loaded_location = (
-            round(lat, 5), round(lon, 5)
+            round(lat, 5),
+            round(lon, 5)
         )
 
         manual_now = chennai_now()
@@ -1299,7 +1469,8 @@ if st.button(
 nearby_results = st.session_state.nearby_traffic_results
 
 if st.session_state.nearby_loaded_location == (
-    round(lat, 5), round(lon, 5)
+    round(lat, 5),
+    round(lon, 5)
 ):
     st.success(
         f"Nearby checks completed. "
@@ -1315,7 +1486,7 @@ if st.session_state.nearby_loaded_location == (
 
 else:
     st.info(
-        "Click 'Load Nearby Live Roads' to check multiple road segments."
+        "Click 'Load Nearby Live Roads' to check multiple nearby roads."
     )
 
 
@@ -1449,17 +1620,22 @@ if traffic["success"]:
         )
 
         st.caption(
-            f"Geometric overlap: {road_information['overlap_length']} metres"
+            f"Geometric overlap: "
+            f"{road_information['overlap_length']} metres"
         )
 
         if road_information["match_status"] != "Strong geometric match":
             st.warning(
-                "The displayed road name is a nearby candidate, "
-                "not a confirmed match."
+                "This is a nearby or approximate OSM road match, "
+                "not a confirmed road-name match."
             )
 
     else:
-        st.warning("No named road could be matched.")
+        st.warning(
+            "No OSM road was found close enough to the TomTom segment. "
+            "Check whether the selected road exists in the loaded "
+            "Chennai road network."
+        )
 
 else:
     st.warning(f"Live traffic unavailable: {traffic['error']}")
@@ -1509,12 +1685,18 @@ if nearby_results:
             if road_info:
                 st.write(f"**From:** {road_info['from']}")
                 st.write(f"**To:** {road_info['to']}")
+                st.write(
+                    f"**Distance from matched road:** "
+                    f"{road_info['match_distance']} metres"
+                )
 
             st.write(f"**Confidence:** {item['confidence']}")
             st.write(f"**Road Closure:** {item['road_closure']}")
 
 else:
-    st.caption("Nearby road details appear after loading nearby live roads.")
+    st.caption(
+        "Nearby road details appear after loading nearby live roads."
+    )
 
 
 # --------------------------------------------------
@@ -2247,12 +2429,10 @@ if route_plan:
 
 st.markdown("### 🗺️ Chennai Interactive Traffic Map")
 
-
 if st.session_state.map_view_center is not None:
     map_center = st.session_state.map_view_center
 else:
     map_center = [lat, lon]
-
 
 if st.session_state.map_view_zoom is not None:
     map_zoom = st.session_state.map_view_zoom
@@ -2556,14 +2736,15 @@ st.caption(
 )
 
 st.caption(
-    "Nearby traffic checks use up to 12 sampled road points "
+    "Nearby traffic checks use up to 12 of the closest road points "
     "within approximately 1.5 km of the searched location. "
     "Multiple points can sometimes return the same road segment."
 )
 
 st.caption(
-    "Road names are matched against nearby OpenStreetMap road geometry. "
-    "Unconfirmed matches are identified as such."
+    "Road names are matched against the loaded OpenStreetMap road network. "
+    "The matching status identifies strong, nearby or approximate matches. "
+    "Roads without a name tag are labelled using their road type."
 )
 
 st.caption(
