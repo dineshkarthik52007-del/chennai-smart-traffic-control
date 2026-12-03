@@ -11,12 +11,20 @@ import os
 import zipfile
 import numpy as np
 
+from zoneinfo import ZoneInfo
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score
 from shapely.geometry import LineString, Point
 from streamlit_folium import st_folium
 from datetime import datetime, timedelta
 from streamlit_autorefresh import st_autorefresh
+
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def chennai_now():
+    return datetime.now(IST)
 
 
 st.set_page_config(
@@ -104,9 +112,7 @@ def init_database():
 def save_traffic_history(results, collection_slot, location_name):
     saved_count = 0
 
-    observed_at = datetime.now().astimezone().isoformat(
-        timespec="seconds"
-    )
+    observed_at = chennai_now().isoformat(timespec="seconds")
 
     with sqlite3.connect(DATABASE_PATH) as connection:
         for item in results:
@@ -792,6 +798,91 @@ def prepare_ml_features(data):
     return features
 
 
+def build_live_ml_inputs(
+    main_traffic,
+    main_coordinates,
+    main_road_information,
+    nearby_traffic,
+    location_name
+):
+    live_rows = []
+    current_time = chennai_now()
+
+    def add_live_row(
+        current_speed,
+        free_flow_speed,
+        coordinates,
+        road_information,
+        road_label
+    ):
+        if current_speed is None or free_flow_speed is None:
+            return
+
+        if free_flow_speed <= 0:
+            return
+
+        congestion, _, _, ratio = classify_traffic(
+            current_speed,
+            free_flow_speed
+        )
+
+        if congestion not in ["Heavy", "Moderate", "Low"]:
+            return
+
+        key = str(segment_key(coordinates)) if coordinates else road_label
+
+        if road_information:
+            road_name = road_information["name"]
+            road_type = road_information["highway"]
+        else:
+            road_name = road_label
+            road_type = "Unknown"
+
+        live_rows.append({
+            "segment_key": key,
+            "road_name": road_name,
+            "road_type": road_type,
+            "current_speed": float(current_speed),
+            "free_flow_speed": float(free_flow_speed),
+            "speed_ratio": float(ratio),
+            "congestion": congestion,
+            "recorded_hour": current_time.hour,
+            "weekday": current_time.weekday(),
+            "month": current_time.month,
+            "location_name": location_name,
+            "observed_at": current_time
+        })
+
+    if main_traffic and main_traffic.get("success"):
+        add_live_row(
+            main_traffic.get("current_speed"),
+            main_traffic.get("free_flow_speed"),
+            main_coordinates,
+            main_road_information,
+            "Selected Location Live Traffic"
+        )
+
+    for index, item in enumerate(nearby_traffic, start=1):
+        add_live_row(
+            item.get("current_speed"),
+            item.get("free_flow_speed"),
+            item.get("coordinates"),
+            item.get("road_information"),
+            f"Nearby Live Road {index}"
+        )
+
+    if not live_rows:
+        return pd.DataFrame()
+
+    live_data = pd.DataFrame(live_rows)
+
+    live_data = live_data.drop_duplicates(
+        subset=["segment_key"]
+    )
+
+    return live_data
+
+
 # --------------------------------------------------
 # ROUTE FUNCTIONS
 # --------------------------------------------------
@@ -849,7 +940,7 @@ def calculate_smart_routes(
     matched_segments = 0
 
     if not history.empty:
-        current_time = datetime.now().astimezone()
+        current_time = chennai_now()
 
         recent = history[
             (
@@ -1028,7 +1119,9 @@ if st.sidebar.button(
 st.sidebar.divider()
 st.sidebar.title("⏱️ Traffic Analysis")
 
-today = datetime.now().date()
+# Use Chennai local date and hour, not the server's local time.
+ist_now = chennai_now()
+today = ist_now.date()
 
 selected_date = st.sidebar.date_input(
     "Select Date",
@@ -1036,9 +1129,9 @@ selected_date = st.sidebar.date_input(
 )
 
 selected_time = st.sidebar.selectbox(
-    "Select Time",
+    "Select Time (Chennai IST)",
     [f"{hour:02d}:00" for hour in range(24)],
-    index=datetime.now().hour
+    index=ist_now.hour
 )
 
 selected_day = st.sidebar.selectbox(
@@ -1119,7 +1212,7 @@ if traffic["success"]:
 # AUTOMATIC TRAFFIC COLLECTION
 # --------------------------------------------------
 
-now = datetime.now().astimezone()
+now = chennai_now()
 last_collection = st.session_state.last_auto_collection
 
 should_collect = (
@@ -1186,7 +1279,7 @@ if st.button(
             round(lat, 5), round(lon, 5)
         )
 
-        manual_now = datetime.now().astimezone()
+        manual_now = chennai_now()
 
         manual_slot = manual_now.replace(
             minute=(manual_now.minute // 5) * 5,
@@ -1251,6 +1344,7 @@ if st.session_state.last_auto_collection:
         + st.session_state.last_auto_collection.strftime(
             "%d-%m-%Y %I:%M:%S %p"
         )
+        + " IST"
     )
 
 else:
@@ -1290,7 +1384,7 @@ st.info(
     f"Location: {st.session_state.location_name} | "
     f"Day: {selected_day} | "
     f"Date: {selected_date.strftime('%d %B %Y')} | "
-    f"Time: {selected_time} | "
+    f"Time: {selected_time} IST | "
     f"Month: {selected_month} | "
     f"Year: {selected_year}"
 )
@@ -1760,9 +1854,9 @@ st.divider()
 st.title("🤖 Machine Learning Traffic Prediction")
 
 st.write(
-    "The Random Forest model learns from consecutive traffic "
-    "observations of the same road and predicts the next recorded "
-    "traffic level."
+    "The Random Forest model learns from historical consecutive "
+    "observations of the same road segment. It then uses current live "
+    "TomTom traffic data as input to predict the next traffic level."
 )
 
 ml_history = get_history_dataframe()
@@ -1790,16 +1884,18 @@ else:
     ml_col3.metric("Model", "Random Forest")
 
     st.caption(
-        "Training samples are created by matching consecutive records "
-        "for the same road segment, with a time gap of 1–15 minutes."
+        "Historical training samples are created by matching consecutive "
+        "records for the same road segment, with a time gap of 1–15 minutes. "
+        "Live TomTom data is used separately for current prediction inputs."
     )
 
     if len(ml_dataset) < 30:
         st.warning(
             f"The model currently has {len(ml_dataset)} usable training "
             "samples. At least 30 are required to begin training. "
-            "Keep the application running so it can collect more "
-            "observations of the same road segments."
+            "Live traffic is available, but a trained Random Forest model "
+            "cannot make a valid ML prediction until enough historical "
+            "labelled samples have been collected."
         )
 
     else:
@@ -1881,88 +1977,63 @@ else:
             )
 
             st.caption(
-                "Accuracy is measured on the latest 20% of the time-ordered "
-                "samples. It is an experimental result and may change "
-                "as more observations are collected."
+                "Accuracy is measured on the latest 20% of the "
+                "time-ordered historical samples. It is experimental "
+                "and may change as more observations are collected."
             )
 
-            st.markdown("### 🔮 Next Traffic-Level Predictions")
+            st.markdown("### 🔴 Live TomTom Traffic Inputs")
 
-            latest_data = ml_history.copy()
-
-            latest_data = latest_data[
-                latest_data["congestion"].isin(
-                    ["Heavy", "Moderate", "Low"]
-                )
-            ].copy()
-
-            latest_data["weekday"] = (
-                latest_data["observed_at"].dt.dayofweek
+            live_ml_data = build_live_ml_inputs(
+                traffic,
+                segment_coordinates,
+                road_information,
+                nearby_results,
+                st.session_state.location_name
             )
 
-            latest_data["month"] = (
-                latest_data["observed_at"].dt.month
-            )
-
-            latest_data = latest_data.sort_values(
-                "observed_at"
-            )
-
-            latest_data = (
-                latest_data.groupby("segment_key", as_index=False)
-                .tail(1)
-            )
-
-            if st.session_state.location_name != "Chennai":
-                location_latest = latest_data[
-                    latest_data["location_name"]
-                    == st.session_state.location_name
-                ]
-
-                if not location_latest.empty:
-                    latest_data = location_latest
-
-            latest_data = latest_data.dropna(
-                subset=[
-                    "current_speed",
-                    "free_flow_speed",
-                    "speed_ratio"
-                ]
-            )
-
-            if latest_data.empty:
-                st.info(
-                    "No recent usable road observations are available "
-                    "for the selected location yet."
+            if live_ml_data.empty:
+                st.warning(
+                    "No usable live TomTom traffic observations are "
+                    "currently available for ML prediction. Refresh "
+                    "live traffic or load nearby live roads."
                 )
 
             else:
-                latest_features = prepare_ml_features(
-                    latest_data
+                st.success(
+                    f"Live traffic inputs available: "
+                    f"{len(live_ml_data)} road segments."
                 )
 
-                latest_features = pd.get_dummies(
-                    latest_features
+                st.markdown("### 🔮 Live Traffic Predictions")
+
+                live_features = prepare_ml_features(
+                    live_ml_data
                 )
 
-                latest_features = latest_features.reindex(
+                live_features = pd.get_dummies(
+                    live_features
+                )
+
+                live_features = live_features.reindex(
                     columns=X.columns,
                     fill_value=0
                 )
 
                 predictions = final_model.predict(
-                    latest_features
+                    live_features
                 )
 
                 probabilities = final_model.predict_proba(
-                    latest_features
+                    live_features
                 )
 
-                prediction_output = latest_data[
+                prediction_output = live_ml_data[
                     [
                         "road_name",
                         "road_type",
                         "current_speed",
+                        "free_flow_speed",
                         "congestion",
                         "observed_at"
                     ]
@@ -1981,19 +2052,20 @@ else:
                     columns={
                         "road_name": "Road Name",
                         "road_type": "Road Type",
-                        "current_speed": "Current Speed (km/h)",
-                        "congestion": "Current Traffic",
-                        "observed_at": "Last Recorded At"
+                        "current_speed": "Live Speed (km/h)",
+                        "free_flow_speed": "Free-flow Speed (km/h)",
+                        "congestion": "Current Live Traffic",
+                        "observed_at": "Prediction Input Time (IST)"
                     }
                 )
 
                 prediction_output = prediction_output.sort_values(
-                    "Last Recorded At",
+                    "Prediction Input Time (IST)",
                     ascending=False
                 )
 
                 st.dataframe(
-                    prediction_output.head(20),
+                    prediction_output,
                     use_container_width=True,
                     hide_index=True
                 )
@@ -2016,10 +2088,12 @@ else:
                 )
 
                 st.info(
-                    "These predictions estimate the next recorded traffic "
-                    "level for each road using its latest stored observation. "
-                    "They are not guaranteed forecasts for a specific future "
-                    "clock time."
+                    "These predictions use current live TomTom speed, "
+                    "free-flow speed, speed ratio, current traffic level, "
+                    "time and road information as model inputs. The model "
+                    "predicts the next traffic category based on patterns "
+                    "learned from historical observations. It is not a "
+                    "guaranteed forecast for a specific future clock time."
                 )
 
 
@@ -2511,9 +2585,15 @@ st.caption(
 )
 
 st.caption(
-    "Machine learning predictions use consecutive stored observations "
-    "of the same road segment. Model accuracy is experimental and "
-    "depends on the amount and quality of collected data."
+    "Machine learning uses historical consecutive observations "
+    "for training and current live TomTom observations for prediction "
+    "inputs. Model accuracy is experimental and depends on the amount "
+    "and quality of collected data."
+)
+
+st.caption(
+    "All application timestamps and time selections use "
+    "Chennai local time (Asia/Kolkata, IST)."
 )
 
 st.caption(
