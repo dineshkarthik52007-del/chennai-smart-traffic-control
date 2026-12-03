@@ -2430,30 +2430,14 @@ else:
 # STREAMLIT MAP COMPONENT
 # --------------------------------------------------
 
-map_output = st_folium(
+st_folium(
     road_map,
     width=None,
     height=650,
     use_container_width=True,
     key=map_key,
-    returned_objects=["center", "zoom"]
+    returned_objects=[]
 )
-
-
-# SAVE THE USER'S CURRENT MAP POSITION AND ZOOM
-
-if map_output:
-    current_center = map_output.get("center")
-    current_zoom = map_output.get("zoom")
-
-    if current_center:
-        st.session_state.map_view_center = [
-            current_center["lat"],
-            current_center["lng"]
-        ]
-
-    if current_zoom is not None:
-        st.session_state.map_view_zoom = current_zoom
 
 
 if st.session_state.route_fit_pending:
