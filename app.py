@@ -290,7 +290,6 @@ def osm_tag_text(value):
 
 
 def get_road_name(road):
-    # OSM can store names in different language and alternate-name tags.
     for field in [
         "name",
         "name:en",
@@ -612,13 +611,162 @@ def match_osm_road(segment_coordinates, named_roads):
 # --------------------------------------------------
 
 def repair_history_road_names():
-    # Historical rows only store a midpoint, not the full TomTom segment.
-    # A nearest-edge lookup at one point can assign the wrong road name,
-    # so leave old unavailable names unchanged rather than guessing.
-    return
+    try:
+        if edges is None or edges.empty:
+            return 0
+
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            records = connection.execute("""
+                SELECT id, latitude, longitude
+                FROM traffic_history
+                WHERE road_name IS NULL
+                   OR TRIM(road_name) = ''
+                   OR LOWER(TRIM(road_name)) IN (
+                       'road name unavailable',
+                       'unnamed road'
+                   )
+            """).fetchall()
+
+        if not records:
+            return 0
+
+        road_edges = edges[
+            edges.geometry.notna()
+            & ~edges.geometry.is_empty
+        ].copy()
+
+        road_edges = road_edges[
+            road_edges.geometry.geom_type.isin([
+                "LineString",
+                "MultiLineString"
+            ])
+        ].copy()
+
+        if road_edges.empty:
+            return 0
+
+        metric_crs = road_edges.estimate_utm_crs()
+
+        if metric_crs is None:
+            return 0
+
+        roads_metric = road_edges.to_crs(metric_crs)
+        spatial_index = roads_metric.sindex
+
+        repaired_count = 0
+
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            for record_id, latitude, longitude in records:
+                if latitude is None or longitude is None:
+                    continue
+
+                try:
+                    latitude = float(latitude)
+                    longitude = float(longitude)
+
+                    if not (
+                        12.7 <= latitude <= 13.5
+                        and 79.8 <= longitude <= 80.5
+                    ):
+                        continue
+
+                    point = gpd.GeoSeries(
+                        [Point(longitude, latitude)],
+                        crs="EPSG:4326"
+                    ).to_crs(metric_crs).iloc[0]
+
+                    search_area = point.buffer(40)
+
+                    candidate_positions = spatial_index.query(
+                        search_area,
+                        predicate="intersects"
+                    )
+
+                    if len(candidate_positions) == 0:
+                        continue
+
+                    candidates = roads_metric.iloc[
+                        candidate_positions
+                    ].copy()
+
+                    candidates["distance"] = (
+                        candidates.geometry.distance(point)
+                    )
+
+                    candidates = candidates[
+                        candidates["distance"] <= 40
+                    ].copy()
+
+                    if candidates.empty:
+                        continue
+
+                    candidates["matched_name"] = candidates.apply(
+                        get_road_name,
+                        axis=1
+                    )
+
+                    candidates = candidates[
+                        ~candidates["matched_name"].str.startswith(
+                            "Unnamed",
+                            na=False
+                        )
+                    ].copy()
+
+                    if candidates.empty:
+                        continue
+
+                    candidates = candidates.sort_values(
+                        "distance",
+                        ascending=True
+                    )
+
+                    best_road = candidates.iloc[0]
+
+                    road_name = str(
+                        best_road["matched_name"]
+                    ).strip()
+
+                    road_type = get_road_type(best_road)
+
+                    if not road_name:
+                        continue
+
+                    possible_name = f"Possible match: {road_name}"
+
+                    connection.execute("""
+                        UPDATE traffic_history
+                        SET road_name = ?,
+                            road_type = ?
+                        WHERE id = ?
+                    """, (
+                        possible_name,
+                        road_type,
+                        record_id
+                    ))
+
+                    repaired_count += 1
+
+                except Exception as record_error:
+                    print(
+                        f"Historical road repair error for "
+                        f"record {record_id}: {record_error}"
+                    )
+                    continue
+
+        return repaired_count
+
+    except Exception as error:
+        print("Historical road repair error:", error)
+        return 0
 
 
-repair_history_road_names()
+repaired_history_count = repair_history_road_names()
+
+if repaired_history_count > 0:
+    print(
+        f"Repaired {repaired_history_count} historical road names."
+    )
+
 
 # --------------------------------------------------
 # TRAFFIC CLASSIFICATION
@@ -665,13 +813,6 @@ def get_nearby_road_points(
     radius=5000,
     max_points=24
 ):
-    """
-    Select a geographically spread sample of driveable OSM roads.
-
-    Local/residential roads receive the largest share so the sample is not
-    dominated by primary roads. TomTom is still queried separately at each
-    selected point, so actual live traffic depends on TomTom coverage.
-    """
     try:
         valid_edges = road_edges[
             road_edges.geometry.notna()
@@ -764,7 +905,6 @@ def get_nearby_road_points(
             classify_road_type
         )
 
-        # Remove near-identical points from parallel/duplicate OSM edges.
         point_frame["coordinate_key"] = (
             (point_frame.geometry.x / 10).round().astype(int).astype(str)
             + "_"
@@ -775,9 +915,8 @@ def get_nearby_road_points(
             subset=["coordinate_key"]
         )
 
-        # A 5 x 5 spatial grid encourages coverage around the whole
-        # selected locality instead of taking only the closest roads.
         cell_size = max(float(radius) / 5.0, 500.0)
+
         point_frame["grid_cell"] = (
             np.floor(
                 (point_frame.geometry.x - (center_point.x - radius))
@@ -798,6 +937,7 @@ def get_nearby_road_points(
                 group.sort_values("distance")
                 for _, group in frame.groupby(group_column, sort=False)
             ]
+
             groups.sort(
                 key=lambda group: float(group["distance"].min())
             )
@@ -825,12 +965,12 @@ def get_nearby_road_points(
 
             return chosen
 
-        # Prefer residential/service streets, then connecting roads.
         quotas = {
             "local": int(max_points * 0.50),
             "connecting": int(max_points * 0.30),
             "major": int(max_points * 0.15)
         }
+
         quotas["other"] = max_points - sum(quotas.values())
 
         selected_indices = []
@@ -846,8 +986,6 @@ def get_nearby_road_points(
 
         selected_indices = list(dict.fromkeys(selected_indices))
 
-        # Fill unused slots from any remaining road category, still
-        # spreading the selection between grid cells and road types.
         if len(selected_indices) < max_points:
             remaining = point_frame.drop(
                 index=selected_indices,
@@ -1769,8 +1907,10 @@ if nearby_results:
                 display_road_name = road_info["name"]
             else:
                 display_road_name = f"Possible: {road_info['name']}"
+
             road_type = road_info["highway"]
             match_status = road_info["match_status"]
+
         else:
             display_road_name = "Road name unavailable"
             road_type = "N/A"
@@ -2582,8 +2722,6 @@ road_map = folium.Map(
 # DISPLAY THE LOADED OSM ROAD NETWORK
 # --------------------------------------------------
 
-# This layer shows roads from the local OSM graph even when TomTom does
-# not return live traffic for those streets. It is separate from traffic.
 map_roads = get_named_roads(
     map_center[0],
     map_center[1],
@@ -2592,16 +2730,17 @@ map_roads = get_named_roads(
 
 if map_roads is not None and not map_roads.empty:
     map_roads = map_roads.copy()
+
     map_roads["road_display_name"] = map_roads.apply(
         get_road_name,
         axis=1
     )
+
     map_roads["road_display_type"] = map_roads.apply(
         get_road_type,
         axis=1
     )
 
-    # Keep only the fields needed by the map to reduce GeoJSON size.
     map_roads = map_roads[
         [
             "geometry",
@@ -2755,6 +2894,7 @@ if (
             main_map_road_name = road_information["name"]
         else:
             main_map_road_name = f"Possible: {road_information['name']}"
+
         road_name = html.escape(main_map_road_name)
         from_location = html.escape(road_information["from"])
         to_location = html.escape(road_information["to"])
@@ -2813,6 +2953,7 @@ if nearby_results:
                 nearby_map_road_name = road_info["name"]
             else:
                 nearby_map_road_name = f"Possible: {road_info['name']}"
+
             road_name = html.escape(nearby_map_road_name)
             from_location = html.escape(road_info["from"])
             to_location = html.escape(road_info["to"])
@@ -2920,6 +3061,7 @@ st_folium(
 if map_roads is not None and not map_roads.empty:
     def is_local_osm_road(value):
         road_type = str(value).lower()
+
         return any(
             road in road_type
             for road in [
@@ -2953,6 +3095,7 @@ if map_roads is not None and not map_roads.empty:
             "road-network file with a full driveable OpenStreetMap graph "
             "to add missing internal streets."
         )
+
 else:
     st.warning(
         "No OpenStreetMap road segments were found around the current "
