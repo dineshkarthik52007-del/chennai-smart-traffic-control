@@ -290,7 +290,18 @@ def osm_tag_text(value):
 
 
 def get_road_name(road):
-    for field in ["name", "ref", "official_name", "alt_name"]:
+    # OSM can store names in different language and alternate-name tags.
+    for field in [
+        "name",
+        "name:en",
+        "name:ta",
+        "official_name",
+        "alt_name",
+        "loc_name",
+        "short_name",
+        "old_name",
+        "ref"
+    ]:
         value = osm_tag_text(road.get(field))
 
         if value:
@@ -299,6 +310,8 @@ def get_road_name(road):
     highway = osm_tag_text(road.get("highway"))
 
     if highway:
+        if "," in highway:
+            highway = highway.split(",")[0].strip()
         return f"Unnamed {highway} road"
 
     return "Unnamed road"
@@ -440,7 +453,7 @@ def get_live_traffic(lat, lon):
 # OPENSTREETMAP ROAD INFORMATION
 # --------------------------------------------------
 
-def get_named_roads(lat, lon, distance=2500):
+def get_named_roads(lat, lon, distance=5000):
     try:
         if edges is None or edges.empty:
             return None
@@ -559,6 +572,9 @@ def match_osm_road(segment_coordinates, named_roads):
 
         elif distance <= 40 and coverage >= 0.15:
             match_status = "Approximate geometric match"
+
+        elif distance <= 25 and coverage >= 0.05:
+            match_status = "Nearby approximate OSM match"
 
         else:
             return None
@@ -692,7 +708,20 @@ def segment_key(coordinates):
 # NEARBY TRAFFIC COLLECTION
 # --------------------------------------------------
 
-def get_nearby_road_points(center_lat, center_lon, road_edges):
+def get_nearby_road_points(
+    center_lat,
+    center_lon,
+    road_edges,
+    radius=5000,
+    max_points=24
+):
+    """
+    Select a geographically spread sample of driveable OSM roads.
+
+    Local/residential roads receive the largest share so the sample is not
+    dominated by primary roads. TomTom is still queried separately at each
+    selected point, so actual live traffic depends on TomTom coverage.
+    """
     try:
         valid_edges = road_edges[
             road_edges.geometry.notna()
@@ -733,15 +762,21 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
         )
 
         point_frame = point_frame[
-            point_frame["distance"] <= 2500
+            point_frame["distance"] <= radius
         ].copy()
 
         if point_frame.empty:
             return []
 
-        highway_values = valid_edges["highway"].reindex(
-            point_frame.index
-        )
+        if "highway" in valid_edges.columns:
+            highway_values = valid_edges["highway"].reindex(
+                point_frame.index
+            )
+        else:
+            highway_values = pd.Series(
+                "other",
+                index=point_frame.index
+            )
 
         def classify_road_type(value):
             if isinstance(value, (list, tuple, set)):
@@ -750,25 +785,28 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
                 types = {str(value).lower()}
 
             major = {
-                "motorway", "trunk", "primary", "secondary"
+                "motorway", "motorway_link", "trunk", "trunk_link",
+                "primary", "primary_link"
             }
 
             connecting = {
-                "tertiary", "unclassified", "residential"
+                "secondary", "secondary_link",
+                "tertiary", "tertiary_link"
             }
 
-            internal = {
-                "living_street", "service", "road", "track"
+            local = {
+                "residential", "living_street", "service",
+                "unclassified", "road", "track"
             }
 
-            if types.intersection(major):
-                return "major"
+            if types.intersection(local):
+                return "local"
 
             if types.intersection(connecting):
                 return "connecting"
 
-            if types.intersection(internal):
-                return "internal"
+            if types.intersection(major):
+                return "major"
 
             return "other"
 
@@ -776,43 +814,115 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
             classify_road_type
         )
 
+        # Remove near-identical points from parallel/duplicate OSM edges.
         point_frame["coordinate_key"] = (
-            point_frame.geometry.x.round(1).astype(str)
+            (point_frame.geometry.x / 10).round().astype(int).astype(str)
             + "_"
-            + point_frame.geometry.y.round(1).astype(str)
+            + (point_frame.geometry.y / 10).round().astype(int).astype(str)
         )
 
         point_frame = point_frame.drop_duplicates(
             subset=["coordinate_key"]
         )
 
-        selected_indices = []
+        # A 5 x 5 spatial grid encourages coverage around the whole
+        # selected locality instead of taking only the closest roads.
+        cell_size = max(float(radius) / 5.0, 500.0)
+        point_frame["grid_cell"] = (
+            np.floor(
+                (point_frame.geometry.x - (center_point.x - radius))
+                / cell_size
+            ).astype(int).astype(str)
+            + "_"
+            + np.floor(
+                (point_frame.geometry.y - (center_point.y - radius))
+                / cell_size
+            ).astype(int).astype(str)
+        )
 
-        for category in ["major", "connecting", "internal", "other"]:
-            category_points = (
-                point_frame[
-                    point_frame["road_category"] == category
-                ]
-                .sort_values("distance")
-                .head(4)
+        def spread_select(frame, limit, group_column="grid_cell"):
+            if frame.empty or limit <= 0:
+                return []
+
+            groups = [
+                group.sort_values("distance")
+                for _, group in frame.groupby(group_column, sort=False)
+            ]
+            groups.sort(
+                key=lambda group: float(group["distance"].min())
             )
 
-            selected_indices.extend(category_points.index.tolist())
+            chosen = []
+
+            while groups and len(chosen) < limit:
+                next_groups = []
+
+                for group in groups:
+                    if len(chosen) >= limit:
+                        next_groups.append(group)
+                        continue
+
+                    if group.empty:
+                        continue
+
+                    chosen.append(group.index[0])
+                    remainder = group.iloc[1:]
+
+                    if not remainder.empty:
+                        next_groups.append(remainder)
+
+                groups = next_groups
+
+            return chosen
+
+        # Prefer residential/service streets, then connecting roads.
+        quotas = {
+            "local": int(max_points * 0.50),
+            "connecting": int(max_points * 0.30),
+            "major": int(max_points * 0.15)
+        }
+        quotas["other"] = max_points - sum(quotas.values())
+
+        selected_indices = []
+
+        for category in ["local", "connecting", "major", "other"]:
+            category_points = point_frame[
+                point_frame["road_category"] == category
+            ].copy()
+
+            selected_indices.extend(
+                spread_select(category_points, quotas[category])
+            )
 
         selected_indices = list(dict.fromkeys(selected_indices))
 
-        remaining_slots = 12 - len(selected_indices)
-
-        if remaining_slots > 0:
-            remaining_points = point_frame.drop(
+        # Fill unused slots from any remaining road category, still
+        # spreading the selection between grid cells and road types.
+        if len(selected_indices) < max_points:
+            remaining = point_frame.drop(
                 index=selected_indices,
                 errors="ignore"
-            ).sort_values("distance").head(remaining_slots)
+            ).copy()
 
-            selected_indices.extend(remaining_points.index.tolist())
+            if not remaining.empty:
+                remaining["selection_group"] = (
+                    remaining["road_category"].astype(str)
+                    + "_"
+                    + remaining["grid_cell"].astype(str)
+                )
+
+                selected_indices.extend(
+                    spread_select(
+                        remaining,
+                        max_points - len(selected_indices),
+                        "selection_group"
+                    )
+                )
+
+        selected_indices = selected_indices[:max_points]
 
         selected_points = point_frame.loc[
-            selected_indices[:12]
+            selected_indices
         ].sort_values("distance")
 
         selected_points = selected_points.to_crs("EPSG:4326")
@@ -840,7 +950,7 @@ def load_nearby_traffic(center_lat, center_lon, road_edges):
     named_roads = get_named_roads(
         center_lat,
         center_lon,
-        2500
+        5000
     )
 
     checked_count = 0
@@ -1403,7 +1513,7 @@ if traffic["success"]:
     )
 
     if len(segment_coordinates) >= 2:
-        named_roads = get_named_roads(lat, lon, 2500)
+        named_roads = get_named_roads(lat, lon, 5000)
 
         road_information = match_osm_road(
             segment_coordinates,
@@ -1463,9 +1573,10 @@ if should_collect:
 st.markdown("### 🚦 Multiple Nearby Live Roads")
 
 st.write(
-    "Check up to 12 sampled road points around the selected location "
-    "using TomTom live traffic, prioritizing major, connecting and "
-    "internal/residential roads."
+    "Check up to 24 geographically distributed road points within "
+    "approximately 5 km of the selected location. Residential, service "
+    "and internal streets receive priority, alongside connecting and "
+    "major roads. Live traffic is shown only where TomTom returns data."
 )
 
 if st.button(
@@ -2503,6 +2614,96 @@ road_map = folium.Map(
 
 
 # --------------------------------------------------
+# DISPLAY THE LOADED OSM ROAD NETWORK
+# --------------------------------------------------
+
+# This layer shows roads from the local OSM graph even when TomTom does
+# not return live traffic for those streets. It is separate from traffic.
+map_roads = get_named_roads(
+    map_center[0],
+    map_center[1],
+    5000
+)
+
+if map_roads is not None and not map_roads.empty:
+    map_roads = map_roads.copy()
+    map_roads["road_display_name"] = map_roads.apply(
+        get_road_name,
+        axis=1
+    )
+    map_roads["road_display_type"] = map_roads.apply(
+        get_road_type,
+        axis=1
+    )
+
+    # Keep only the fields needed by the map to reduce GeoJSON size.
+    map_roads = map_roads[
+        [
+            "geometry",
+            "road_display_name",
+            "road_display_type"
+        ]
+    ].copy()
+
+    osm_road_layer = folium.FeatureGroup(
+        name="OpenStreetMap Roads (including local streets)",
+        show=True
+    )
+
+    def osm_road_style(feature):
+        road_type = str(
+            feature["properties"].get("road_display_type", "")
+        ).lower()
+
+        if any(
+            road in road_type
+            for road in [
+                "residential", "living_street", "service",
+                "unclassified", "road", "track"
+            ]
+        ):
+            return {
+                "color": "#64748b",
+                "weight": 2,
+                "opacity": 0.65
+            }
+
+        if any(
+            road in road_type
+            for road in [
+                "tertiary", "secondary"
+            ]
+        ):
+            return {
+                "color": "#475569",
+                "weight": 2.8,
+                "opacity": 0.75
+            }
+
+        return {
+            "color": "#334155",
+            "weight": 3.2,
+            "opacity": 0.8
+        }
+
+    folium.GeoJson(
+        data=map_roads.to_json(),
+        name="Loaded OSM road segments",
+        style_function=osm_road_style,
+        tooltip=folium.GeoJsonTooltip(
+            fields=[
+                "road_display_name",
+                "road_display_type"
+            ],
+            aliases=["Road:", "Road type:"],
+            sticky=True
+        )
+    ).add_to(osm_road_layer)
+
+    osm_road_layer.add_to(road_map)
+
+
+# --------------------------------------------------
 # DISPLAY SMART ALTERNATIVE ROUTES
 # --------------------------------------------------
 
@@ -2743,6 +2944,48 @@ st_folium(
     returned_objects=[]
 )
 
+if map_roads is not None and not map_roads.empty:
+    def is_local_osm_road(value):
+        road_type = str(value).lower()
+        return any(
+            road in road_type
+            for road in [
+                "residential",
+                "living_street",
+                "service",
+                "unclassified",
+                "road",
+                "track"
+            ]
+        )
+
+    local_osm_count = int(
+        map_roads["road_display_type"].apply(
+            is_local_osm_road
+        ).sum()
+    )
+
+    st.caption(
+        f"OpenStreetMap roads loaded within 5 km of the map centre: "
+        f"{len(map_roads):,} | Local/residential/service road segments: "
+        f"{local_osm_count:,}"
+    )
+
+    if local_osm_count == 0:
+        st.warning(
+            "The loaded Chennai road graph contains no residential, "
+            "service or other local-road segments around this map area. "
+            "The app can display only roads included in "
+            "chennai_roads.graphml / chennai_roads.zip. Replace that "
+            "road-network file with a full driveable OpenStreetMap graph "
+            "to add missing internal streets."
+        )
+else:
+    st.warning(
+        "No OpenStreetMap road segments were found around the current "
+        "map centre in the loaded road graph."
+    )
+
 
 if st.session_state.route_fit_pending:
     st.session_state.route_fit_pending = False
@@ -2780,16 +3023,18 @@ st.caption(
 )
 
 st.caption(
-    "Only calculated routes and available TomTom traffic segments "
-    "are displayed as coloured road overlays. The full Chennai road "
-    "network is not drawn as a blue overlay."
+    "The map includes a separate OpenStreetMap road layer for the loaded "
+    "network around the selected map area, including local streets when "
+    "they exist in the graph. Coloured overlays show only available TomTom "
+    "traffic segments and calculated routes."
 )
 
 st.caption(
-    "Nearby traffic checks use up to 12 sampled road points within "
-    "approximately 2.5 km of the searched location, prioritizing major, "
-    "connecting and internal/residential roads. Multiple points can "
-    "sometimes return the same road segment."
+    "Nearby traffic checks use up to 24 geographically distributed "
+    "sample points within approximately 5 km of the selected location. "
+    "Residential, service and internal streets are prioritized, while "
+    "connecting and major roads are also sampled. Multiple sample points "
+    "can sometimes return the same TomTom traffic segment."
 )
 
 st.caption(
@@ -2808,8 +3053,9 @@ st.caption(
 
 st.caption(
     "Historical observations are stored locally in "
-    "data/traffic_history.db. Collection covers the currently "
-    "selected location and sampled nearby roads, not all Chennai."
+    "data/traffic_history.db. Collection covers the selected location "
+    "and sampled nearby roads within its search radius, not every Chennai "
+    "road simultaneously."
 )
 
 st.caption(
