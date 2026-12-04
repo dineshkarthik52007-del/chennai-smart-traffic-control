@@ -502,6 +502,14 @@ def get_named_roads(lat, lon, distance=5000):
 
 
 def match_osm_road(segment_coordinates, named_roads):
+    """
+    Match a TomTom traffic segment to nearby OSM geometry.
+
+    TomTom does not provide a road name in this response. Even a strong
+    geometric match is only an OSM-derived candidate, not independent proof
+    that the road name is correct. Weak matches never expose a candidate
+    road name as if it were confirmed.
+    """
     if not segment_coordinates or len(segment_coordinates) < 2:
         return None
 
@@ -518,12 +526,10 @@ def match_osm_road(segment_coordinates, named_roads):
             return None
 
         metric_crs = named_roads.estimate_utm_crs()
-
         if metric_crs is None:
             return None
 
         roads_metric = named_roads.to_crs(metric_crs)
-
         segment_metric = gpd.GeoSeries(
             [segment_line],
             crs="EPSG:4326"
@@ -536,7 +542,6 @@ def match_osm_road(segment_coordinates, named_roads):
             roads_metric.geometry.notna()
             & ~roads_metric.geometry.is_empty
         )
-
         roads_metric = roads_metric[valid_geometry].copy()
 
         if roads_metric.empty:
@@ -545,9 +550,7 @@ def match_osm_road(segment_coordinates, named_roads):
         roads_metric["match_distance"] = (
             roads_metric.geometry.distance(segment_metric)
         )
-
         segment_buffer = segment_metric.buffer(10)
-
         roads_metric["coverage"] = (
             roads_metric.geometry.intersection(segment_buffer).length
             / segment_metric.length
@@ -557,25 +560,31 @@ def match_osm_road(segment_coordinates, named_roads):
             by=["coverage", "match_distance"],
             ascending=[False, True]
         )
-
         best_road = roads_metric.iloc[0]
 
         distance = float(best_road["match_distance"])
         coverage = float(best_road["coverage"])
         segment_length = float(segment_metric.length)
 
-        if distance <= 10 and coverage >= 0.65:
-            match_status = "Strong geometric match"
-
+        if distance <= 8 and coverage >= 0.80:
+            match_status = "High-confidence geometric match"
+            display_name = get_road_name(best_road)
+            name_quality = (
+                "OSM-derived candidate; geometry aligns strongly, "
+                "but the road name is not independently verified"
+            )
         elif distance <= 20 and coverage >= 0.35:
-            match_status = "Likely geometric match"
-
+            match_status = "Likely geometric match — road name unverified"
+            display_name = "Road name unavailable (likely match only)"
+            name_quality = "Unverified; candidate road name hidden"
         elif distance <= 40 and coverage >= 0.15:
-            match_status = "Approximate geometric match"
-
+            match_status = "Approximate geometric match — road name unverified"
+            display_name = "Road name unavailable (approximate match)"
+            name_quality = "Unverified; candidate road name hidden"
         elif distance <= 25 and coverage >= 0.05:
-            match_status = "Nearby approximate OSM match"
-
+            match_status = "Nearby approximate OSM match — road name unverified"
+            display_name = "Road name unavailable (nearby match only)"
+            name_quality = "Unverified; candidate road name hidden"
         else:
             return None
 
@@ -583,20 +592,16 @@ def match_osm_road(segment_coordinates, named_roads):
         last_point = segment_coordinates[-1]
 
         return {
-            "name": get_road_name(best_road),
-            "from": (
-                f"{first_point[0]:.5f}, "
-                f"{first_point[1]:.5f}"
-            ),
-            "to": (
-                f"{last_point[0]:.5f}, "
-                f"{last_point[1]:.5f}"
-            ),
+            "name": display_name,
+            "from": f"{first_point[0]:.5f}, {first_point[1]:.5f}",
+            "to": f"{last_point[0]:.5f}, {last_point[1]:.5f}",
             "highway": get_road_type(best_road),
             "length": segment_length,
             "match_distance": round(distance, 1),
             "coverage_percent": round(coverage * 100, 1),
-            "match_status": match_status
+            "match_status": match_status,
+            "name_quality": name_quality,
+            "name_verified": False
         }
 
     except Exception as error:
@@ -609,65 +614,10 @@ def match_osm_road(segment_coordinates, named_roads):
 # --------------------------------------------------
 
 def repair_history_road_names():
-    try:
-        with sqlite3.connect(DATABASE_PATH) as connection:
-            old_rows = connection.execute("""
-                SELECT id, latitude, longitude
-                FROM traffic_history
-                WHERE road_name IS NULL
-                   OR TRIM(road_name) = ''
-                   OR road_name = 'Road name unavailable'
-            """).fetchall()
-
-            repaired_count = 0
-
-            for row_id, latitude, longitude in old_rows:
-                if latitude is None or longitude is None:
-                    continue
-
-                try:
-                    nearest = ox.distance.nearest_edges(
-                        G,
-                        X=float(longitude),
-                        Y=float(latitude)
-                    )
-
-                    u, v, key = nearest
-                    road_data = G.edges[u, v, key]
-
-                    road_name = get_road_name(road_data)
-                    road_type = get_road_type(road_data)
-
-                    connection.execute("""
-                        UPDATE traffic_history
-                        SET road_name = ?, road_type = ?
-                        WHERE id = ?
-                    """, (
-                        road_name,
-                        road_type,
-                        row_id
-                    ))
-
-                    repaired_count += 1
-
-                except Exception as error:
-                    print(
-                        f"Could not repair road name for record "
-                        f"{row_id}: {error}"
-                    )
-
-            connection.commit()
-
-            if repaired_count:
-                print(
-                    f"Repaired {repaired_count} historical road names."
-                )
-
-    except Exception as error:
-        print("Historical road-name repair error:", error)
-
-
-repair_history_road_names()
+    # Historical rows store only a segment midpoint, not the full TomTom
+    # geometry. A nearest-edge lookup at one point cannot verify a road name.
+    # Leave old unavailable names unchanged rather than assigning a guess.
+    return
 
 
 # --------------------------------------------------
@@ -1775,10 +1725,17 @@ if traffic["success"]:
             f"{road_information['coverage_percent']}%"
         )
 
-        if road_information["match_status"] != "Strong geometric match":
+        if road_information["match_status"] == "High-confidence geometric match":
+            st.info(
+                "The TomTom segment aligns closely with this OSM road. "
+                "The displayed name is still OSM-derived and is not "
+                "independently verified by TomTom."
+            )
+        else:
             st.warning(
-                "This is a likely or approximate OSM road match, "
-                "not a confirmed road-name match."
+                "This is only a likely or approximate location match. "
+                "The app hides the candidate road name because it is not "
+                "reliable enough to display as the actual road name."
             )
 
     else:
@@ -1832,6 +1789,11 @@ if nearby_results:
 
             st.write(f"**Road Type:** {road_type}")
             st.write(f"**Matching Status:** {match_status}")
+            if road_info:
+                st.caption(road_info.get(
+                    "name_quality",
+                    "OSM-derived road name; not independently verified."
+                ))
 
             if road_info:
                 st.write(f"**From:** {road_info['from']}")
@@ -2791,6 +2753,9 @@ if (
         to_location = html.escape(road_information["to"])
         road_type = html.escape(road_information["highway"])
         match_status = html.escape(road_information["match_status"])
+        name_quality = html.escape(road_information.get(
+            "name_quality", "OSM-derived; not independently verified"
+        ))
         match_distance = road_information["match_distance"]
         coverage_percent = road_information["coverage_percent"]
 
@@ -2800,6 +2765,7 @@ if (
         to_location = "Unavailable"
         road_type = "Unavailable"
         match_status = "Not matched"
+        name_quality = "No OSM road match"
         match_distance = "N/A"
         coverage_percent = "N/A"
 
@@ -2811,6 +2777,7 @@ if (
         <b>To:</b> {to_location}<br>
         <b>Road Type:</b> {road_type}<br>
         <b>Match:</b> {match_status}<br>
+        <b>Name reliability:</b> {name_quality}<br>
         <b>Distance:</b> {match_distance} metres<br>
         <b>Segment Coverage:</b> {coverage_percent}%<br>
         <hr>
@@ -2845,6 +2812,9 @@ if nearby_results:
             to_location = html.escape(road_info["to"])
             road_type = html.escape(road_info["highway"])
             match_status = html.escape(road_info["match_status"])
+            name_quality = html.escape(road_info.get(
+                "name_quality", "OSM-derived; not independently verified"
+            ))
             coverage_percent = road_info["coverage_percent"]
 
         else:
@@ -2853,6 +2823,7 @@ if nearby_results:
             to_location = "Unavailable"
             road_type = "Unavailable"
             match_status = "Not matched"
+            name_quality = "No OSM road match"
             coverage_percent = "N/A"
 
         popup_text = f"""
@@ -2863,6 +2834,7 @@ if nearby_results:
             <b>To:</b> {to_location}<br>
             <b>Road Type:</b> {road_type}<br>
             <b>Match:</b> {match_status}<br>
+            <b>Name reliability:</b> {name_quality}<br>
             <b>Segment Coverage:</b> {coverage_percent}%<br>
             <hr>
             <b>Current Speed:</b> {item['current_speed']} km/h<br>
