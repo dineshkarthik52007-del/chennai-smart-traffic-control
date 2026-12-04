@@ -1,4 +1,3 @@
-
 import streamlit as st
 import osmnx as ox
 import folium
@@ -291,11 +290,6 @@ def osm_tag_text(value):
 
 
 def get_road_name(road):
-    """
-    Return the best available OSM road name.
-    Supports name, ref, official_name and alt_name.
-    """
-
     for field in ["name", "ref", "official_name", "alt_name"]:
         value = osm_tag_text(road.get(field))
 
@@ -312,7 +306,6 @@ def get_road_name(road):
 
 def get_road_type(road):
     highway = osm_tag_text(road.get("highway"))
-
     return highway if highway else "Unknown"
 
 
@@ -447,14 +440,7 @@ def get_live_traffic(lat, lon):
 # OPENSTREETMAP ROAD INFORMATION
 # --------------------------------------------------
 
-def get_named_roads(lat, lon, distance=1800):
-    """
-    Get nearby road geometries from the already-loaded Chennai road network.
-
-    This avoids a separate OSM Overpass features query and does not discard
-    roads just because they have no 'name' tag.
-    """
-
+def get_named_roads(lat, lon, distance=2500):
     try:
         if edges is None or edges.empty:
             return None
@@ -515,6 +501,9 @@ def match_osm_road(segment_coordinates, named_roads):
             for point in segment_coordinates
         ])
 
+        if segment_line.is_empty or segment_line.length == 0:
+            return None
+
         metric_crs = named_roads.estimate_utm_crs()
 
         if metric_crs is None:
@@ -527,6 +516,9 @@ def match_osm_road(segment_coordinates, named_roads):
             crs="EPSG:4326"
         ).to_crs(metric_crs).iloc[0]
 
+        if segment_metric.length <= 0:
+            return None
+
         valid_geometry = (
             roads_metric.geometry.notna()
             & ~roads_metric.geometry.is_empty
@@ -537,47 +529,36 @@ def match_osm_road(segment_coordinates, named_roads):
         if roads_metric.empty:
             return None
 
-        # Distance between each OSM road and the TomTom segment.
         roads_metric["match_distance"] = (
             roads_metric.geometry.distance(segment_metric)
         )
 
-        # Measure how much of each OSM road lies within a small buffer
-        # around the TomTom segment.
-        segment_buffer = segment_metric.buffer(12)
+        segment_buffer = segment_metric.buffer(10)
 
-        roads_metric["overlap_length"] = (
+        roads_metric["coverage"] = (
             roads_metric.geometry.intersection(segment_buffer).length
-        )
+            / segment_metric.length
+        ).clip(0, 1)
 
-        # Prefer roads that overlap the TomTom segment, then the nearest.
         roads_metric = roads_metric.sort_values(
-            by=["overlap_length", "match_distance"],
+            by=["coverage", "match_distance"],
             ascending=[False, True]
         )
 
         best_road = roads_metric.iloc[0]
 
         distance = float(best_road["match_distance"])
-        overlap_length = float(best_road["overlap_length"])
+        coverage = float(best_road["coverage"])
         segment_length = float(segment_metric.length)
 
-        road_name = get_road_name(best_road)
-        highway = get_road_type(best_road)
-
-        required_overlap = min(
-            15,
-            max(3, segment_length * 0.30)
-        )
-
-        if distance <= 12 and overlap_length >= required_overlap:
+        if distance <= 10 and coverage >= 0.65:
             match_status = "Strong geometric match"
 
-        elif distance <= 30:
-            match_status = "Nearby road - unconfirmed"
+        elif distance <= 20 and coverage >= 0.35:
+            match_status = "Likely geometric match"
 
-        elif distance <= 60:
-            match_status = "Nearest OSM road - approximate"
+        elif distance <= 40 and coverage >= 0.15:
+            match_status = "Approximate geometric match"
 
         else:
             return None
@@ -586,7 +567,7 @@ def match_osm_road(segment_coordinates, named_roads):
         last_point = segment_coordinates[-1]
 
         return {
-            "name": road_name,
+            "name": get_road_name(best_road),
             "from": (
                 f"{first_point[0]:.5f}, "
                 f"{first_point[1]:.5f}"
@@ -595,10 +576,10 @@ def match_osm_road(segment_coordinates, named_roads):
                 f"{last_point[0]:.5f}, "
                 f"{last_point[1]:.5f}"
             ),
-            "highway": highway,
+            "highway": get_road_type(best_road),
             "length": segment_length,
             "match_distance": round(distance, 1),
-            "overlap_length": round(overlap_length, 1),
+            "coverage_percent": round(coverage * 100, 1),
             "match_status": match_status
         }
 
@@ -612,13 +593,6 @@ def match_osm_road(segment_coordinates, named_roads):
 # --------------------------------------------------
 
 def repair_history_road_names():
-    """
-    Repair older database rows whose road name was unavailable.
-
-    The nearest OSM road edge is found using each saved observation's
-    latitude and longitude.
-    """
-
     try:
         with sqlite3.connect(DATABASE_PATH) as connection:
             old_rows = connection.execute("""
@@ -643,7 +617,6 @@ def repair_history_road_names():
                     )
 
                     u, v, key = nearest
-
                     road_data = G.edges[u, v, key]
 
                     road_name = get_road_name(road_data)
@@ -678,7 +651,6 @@ def repair_history_road_names():
         print("Historical road-name repair error:", error)
 
 
-# Repair old database records after loading the OSM road network.
 repair_history_road_names()
 
 
@@ -727,6 +699,16 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
             & ~road_edges.geometry.is_empty
         ].copy()
 
+        valid_edges = valid_edges[
+            valid_edges.geometry.geom_type.isin([
+                "LineString",
+                "MultiLineString"
+            ])
+        ].copy()
+
+        if valid_edges.empty:
+            return []
+
         metric_crs = valid_edges.estimate_utm_crs()
 
         if metric_crs is None:
@@ -751,11 +733,48 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
         )
 
         point_frame = point_frame[
-            point_frame["distance"] <= 1500
+            point_frame["distance"] <= 2500
         ].copy()
 
         if point_frame.empty:
             return []
+
+        highway_values = valid_edges["highway"].reindex(
+            point_frame.index
+        )
+
+        def classify_road_type(value):
+            if isinstance(value, (list, tuple, set)):
+                types = {str(item).lower() for item in value}
+            else:
+                types = {str(value).lower()}
+
+            major = {
+                "motorway", "trunk", "primary", "secondary"
+            }
+
+            connecting = {
+                "tertiary", "unclassified", "residential"
+            }
+
+            internal = {
+                "living_street", "service", "road", "track"
+            }
+
+            if types.intersection(major):
+                return "major"
+
+            if types.intersection(connecting):
+                return "connecting"
+
+            if types.intersection(internal):
+                return "internal"
+
+            return "other"
+
+        point_frame["road_category"] = highway_values.apply(
+            classify_road_type
+        )
 
         point_frame["coordinate_key"] = (
             point_frame.geometry.x.round(1).astype(str)
@@ -767,14 +786,34 @@ def get_nearby_road_points(center_lat, center_lon, road_edges):
             subset=["coordinate_key"]
         )
 
-        number_of_points = min(12, len(point_frame))
+        selected_indices = []
 
-        # Select the 12 nearest road points instead of random points.
-        selected_points = (
-            point_frame
-            .sort_values("distance")
-            .head(number_of_points)
-        )
+        for category in ["major", "connecting", "internal", "other"]:
+            category_points = (
+                point_frame[
+                    point_frame["road_category"] == category
+                ]
+                .sort_values("distance")
+                .head(4)
+            )
+
+            selected_indices.extend(category_points.index.tolist())
+
+        selected_indices = list(dict.fromkeys(selected_indices))
+
+        remaining_slots = 12 - len(selected_indices)
+
+        if remaining_slots > 0:
+            remaining_points = point_frame.drop(
+                index=selected_indices,
+                errors="ignore"
+            ).sort_values("distance").head(remaining_slots)
+
+            selected_indices.extend(remaining_points.index.tolist())
+
+        selected_points = point_frame.loc[
+            selected_indices[:12]
+        ].sort_values("distance")
 
         selected_points = selected_points.to_crs("EPSG:4326")
 
@@ -801,7 +840,7 @@ def load_nearby_traffic(center_lat, center_lon, road_edges):
     named_roads = get_named_roads(
         center_lat,
         center_lon,
-        1800
+        2500
     )
 
     checked_count = 0
@@ -1364,7 +1403,7 @@ if traffic["success"]:
     )
 
     if len(segment_coordinates) >= 2:
-        named_roads = get_named_roads(lat, lon, 1800)
+        named_roads = get_named_roads(lat, lon, 2500)
 
         road_information = match_osm_road(
             segment_coordinates,
@@ -1424,8 +1463,9 @@ if should_collect:
 st.markdown("### 🚦 Multiple Nearby Live Roads")
 
 st.write(
-    "Check up to 12 nearby road points around the selected location "
-    "using TomTom live traffic."
+    "Check up to 12 sampled road points around the selected location "
+    "using TomTom live traffic, prioritizing major, connecting and "
+    "internal/residential roads."
 )
 
 if st.button(
@@ -1620,13 +1660,13 @@ if traffic["success"]:
         )
 
         st.caption(
-            f"Geometric overlap: "
-            f"{road_information['overlap_length']} metres"
+            f"TomTom segment coverage by matched OSM road: "
+            f"{road_information['coverage_percent']}%"
         )
 
         if road_information["match_status"] != "Strong geometric match":
             st.warning(
-                "This is a nearby or approximate OSM road match, "
+                "This is a likely or approximate OSM road match, "
                 "not a confirmed road-name match."
             )
 
@@ -1688,6 +1728,10 @@ if nearby_results:
                 st.write(
                     f"**Distance from matched road:** "
                     f"{road_info['match_distance']} metres"
+                )
+                st.write(
+                    f"**TomTom segment coverage:** "
+                    f"{road_info['coverage_percent']}%"
                 )
 
             st.write(f"**Confidence:** {item['confidence']}")
@@ -2547,6 +2591,7 @@ if (
         road_type = html.escape(road_information["highway"])
         match_status = html.escape(road_information["match_status"])
         match_distance = road_information["match_distance"]
+        coverage_percent = road_information["coverage_percent"]
 
     else:
         road_name = "Road name unavailable"
@@ -2555,6 +2600,7 @@ if (
         road_type = "Unavailable"
         match_status = "Not matched"
         match_distance = "N/A"
+        coverage_percent = "N/A"
 
     popup_text = f"""
     <div style="width:260px;font-family:Arial;">
@@ -2565,6 +2611,7 @@ if (
         <b>Road Type:</b> {road_type}<br>
         <b>Match:</b> {match_status}<br>
         <b>Distance:</b> {match_distance} metres<br>
+        <b>Segment Coverage:</b> {coverage_percent}%<br>
         <hr>
         <b>Current Speed:</b> {current_speed} km/h<br>
         <b>Free-flow Speed:</b> {free_flow_speed} km/h<br>
@@ -2597,6 +2644,7 @@ if nearby_results:
             to_location = html.escape(road_info["to"])
             road_type = html.escape(road_info["highway"])
             match_status = html.escape(road_info["match_status"])
+            coverage_percent = road_info["coverage_percent"]
 
         else:
             road_name = "Road name unavailable"
@@ -2604,6 +2652,7 @@ if nearby_results:
             to_location = "Unavailable"
             road_type = "Unavailable"
             match_status = "Not matched"
+            coverage_percent = "N/A"
 
         popup_text = f"""
         <div style="width:260px;font-family:Arial;">
@@ -2613,6 +2662,7 @@ if nearby_results:
             <b>To:</b> {to_location}<br>
             <b>Road Type:</b> {road_type}<br>
             <b>Match:</b> {match_status}<br>
+            <b>Segment Coverage:</b> {coverage_percent}%<br>
             <hr>
             <b>Current Speed:</b> {item['current_speed']} km/h<br>
             <b>Free-flow Speed:</b> {item['free_flow_speed']} km/h<br>
@@ -2736,14 +2786,17 @@ st.caption(
 )
 
 st.caption(
-    "Nearby traffic checks use up to 12 of the closest road points "
-    "within approximately 1.5 km of the searched location. "
-    "Multiple points can sometimes return the same road segment."
+    "Nearby traffic checks use up to 12 sampled road points within "
+    "approximately 2.5 km of the searched location, prioritizing major, "
+    "connecting and internal/residential roads. Multiple points can "
+    "sometimes return the same road segment."
 )
 
 st.caption(
     "Road names are matched against the loaded OpenStreetMap road network. "
-    "The matching status identifies strong, nearby or approximate matches. "
+    "The matching status identifies strong, likely or approximate matches. "
+    "Coverage indicates the proportion of the TomTom segment length "
+    "covered by the matched OSM road within the matching buffer. "
     "Roads without a name tag are labelled using their road type."
 )
 
