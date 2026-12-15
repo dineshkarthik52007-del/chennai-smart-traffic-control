@@ -328,107 +328,64 @@ def get_road_type(road):
 # --------------------------------------------------
 
 @st.cache_data(ttl=3600, show_spinner=False)
+
+
+@st.cache_data(ttl=86400)
 def search_location(place):
     name = place.strip()
 
     if not name:
         raise ValueError("Please enter a location.")
 
-    queries = [
-        f"{name}, Chennai, Tamil Nadu, India",
-        f"{name}, Chennai, India",
-        f"{name}, Tamil Nadu, India",
-        f"{name}, India"
-    ]
+    url = "https://nominatim.openstreetmap.org/search"
 
     headers = {
-        "User-Agent": "ChennaiSmartTrafficControl/2.0",
-        "Accept": "application/json",
-        "Accept-Language": "en"
+        "User-Agent": "ChennaiSmartTrafficControl/1.0 (contact: YOUR_EMAIL)"
     }
 
-    last_error = None
-    chennai_results = []
+    params = {
+        "q": f"{name}, Chennai, Tamil Nadu, India",
+        "format": "jsonv2",
+        "limit": 5,
+        "countrycodes": "in",
+        "viewbox": "79.8,13.5,80.5,12.7",
+        "bounded": 1
+    }
 
-    for query_number, query in enumerate(queries):
-        try:
-            if query_number > 0:
-                time.sleep(1.1)
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=20
+        )
 
-            response = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={
-                    "q": query,
-                    "format": "jsonv2",
-                    "limit": 10,
-                    "countrycodes": "in",
-                    "addressdetails": 1
-                },
-                headers=headers,
-                timeout=20
+        if response.status_code in (403, 429, 629):
+            raise ValueError(
+                "OpenStreetMap is temporarily limiting location searches. "
+                "Please wait before trying again."
             )
 
-            if response.status_code == 429:
-                raise ValueError(
-                    "OpenStreetMap search is rate-limited. "
-                    "Wait a minute and try again."
-                )
+        response.raise_for_status()
 
-            if response.status_code in (403, 503):
-                raise ValueError(
-                    "OpenStreetMap search is temporarily unavailable "
-                    f"(HTTP {response.status_code}). Try again later."
-                )
+        results = response.json()
 
-            if response.status_code != 200:
-                last_error = f"OpenStreetMap returned HTTP {response.status_code}."
-                continue
+        for result in results:
+            lat = float(result["lat"])
+            lon = float(result["lon"])
 
-            for result in response.json():
-                try:
-                    result_lat = float(result["lat"])
-                    result_lon = float(result["lon"])
+            if 12.7 <= lat <= 13.5 and 79.8 <= lon <= 80.5:
+                return lat, lon
 
-                    if (
-                        12.7 <= result_lat <= 13.5
-                        and 79.8 <= result_lon <= 80.5
-                    ):
-                        chennai_results.append({
-                            "lat": result_lat,
-                            "lon": result_lon,
-                            "name": result.get("name", ""),
-                            "display_name": result.get("display_name", "")
-                        })
-                except (KeyError, TypeError, ValueError):
-                    continue
+        raise ValueError(
+            "Location not found in Chennai. Try another location name."
+        )
 
-            if chennai_results:
-                break
+    except requests.RequestException as error:
+        raise ValueError(
+            f"Location search service error: {error}"
+        )
 
-        except ValueError:
-            raise
-        except requests.RequestException as error:
-            last_error = str(error)
-            continue
-
-    if chennai_results:
-        requested_name = name.casefold()
-        exact_matches = [
-            result for result in chennai_results
-            if requested_name in (
-                result["name"] + " " + result["display_name"]
-            ).casefold()
-        ]
-        selected = exact_matches[0] if exact_matches else chennai_results[0]
-        return selected["lat"], selected["lon"]
-
-    if last_error:
-        raise ValueError(f"Location search service error: {last_error}")
-
-    raise ValueError(
-        f"'{name}' was not found within the Chennai search area. "
-        "Try entering the locality name with Chennai, Tamil Nadu."
-    )
 
 
 # TOMTOM LIVE TRAFFIC
