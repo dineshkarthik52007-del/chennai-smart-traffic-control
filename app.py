@@ -327,7 +327,6 @@ def get_road_type(road):
 # LOCATION SEARCH
 # --------------------------------------------------
 
-@st.cache_data(ttl=3600, show_spinner=False)
 
 
 @st.cache_data(ttl=86400)
@@ -337,54 +336,107 @@ def search_location(place):
     if not name:
         raise ValueError("Please enter a location.")
 
-    url = "https://nominatim.openstreetmap.org/search"
+    # Chennai geographic boundaries
+    MIN_LAT = 12.7
+    MAX_LAT = 13.5
+    MIN_LON = 79.8
+    MAX_LON = 80.5
 
     headers = {
-        "User-Agent": "ChennaiSmartTrafficControl/1.0 (contact: YOUR_EMAIL)"
+        "User-Agent": "ChennaiSmartTrafficControl/1.0"
     }
 
-    params = {
-        "q": f"{name}, Chennai, Tamil Nadu, India",
-        "format": "jsonv2",
-        "limit": 5,
-        "countrycodes": "in",
-        "viewbox": "79.8,13.5,80.5,12.7",
-        "bounded": 1
-    }
-
+    # ------------------------------------------------
+    # 1. PRIMARY SEARCH: PHOTON
+    # ------------------------------------------------
     try:
+        photon_url = "https://photon.komoot.io/api/"
+
+        photon_params = {
+            "q": f"{name}, Chennai, Tamil Nadu, India",
+            "lat": 13.0827,
+            "lon": 80.2707,
+            "limit": 10,
+            "lang": "en"
+        }
+
         response = requests.get(
-            url,
-            params=params,
+            photon_url,
+            params=photon_params,
             headers=headers,
             timeout=20
         )
 
-        if response.status_code in (403, 429, 629):
-            raise ValueError(
-                "OpenStreetMap is temporarily limiting location searches. "
-                "Please wait before trying again."
-            )
+        response.raise_for_status()
+
+        data = response.json()
+
+        for feature in data.get("features", []):
+            coordinates = feature.get(
+                "geometry", {}
+            ).get("coordinates", [])
+
+            if len(coordinates) < 2:
+                continue
+
+            result_lon = float(coordinates[0])
+            result_lat = float(coordinates[1])
+
+            if (
+                MIN_LAT <= result_lat <= MAX_LAT
+                and MIN_LON <= result_lon <= MAX_LON
+            ):
+                return result_lat, result_lon
+
+    except (requests.RequestException, ValueError, KeyError):
+        pass
+
+    # ------------------------------------------------
+    # 2. BACKUP SEARCH: NOMINATIM
+    # ------------------------------------------------
+    try:
+        nominatim_url = (
+            "https://nominatim.openstreetmap.org/search"
+        )
+
+        nominatim_params = {
+            "q": f"{name}, Chennai, Tamil Nadu, India",
+            "format": "jsonv2",
+            "limit": 10,
+            "countrycodes": "in",
+            "viewbox": "79.8,13.5,80.5,12.7",
+            "bounded": 1
+        }
+
+        response = requests.get(
+            nominatim_url,
+            params=nominatim_params,
+            headers=headers,
+            timeout=20
+        )
 
         response.raise_for_status()
 
         results = response.json()
 
         for result in results:
-            lat = float(result["lat"])
-            lon = float(result["lon"])
+            result_lat = float(result["lat"])
+            result_lon = float(result["lon"])
 
-            if 12.7 <= lat <= 13.5 and 79.8 <= lon <= 80.5:
-                return lat, lon
+            if (
+                MIN_LAT <= result_lat <= MAX_LAT
+                and MIN_LON <= result_lon <= MAX_LON
+            ):
+                return result_lat, result_lon
 
-        raise ValueError(
-            "Location not found in Chennai. Try another location name."
-        )
+    except (requests.RequestException, ValueError, KeyError):
+        pass
 
-    except requests.RequestException as error:
-        raise ValueError(
-            f"Location search service error: {error}"
-        )
+    raise ValueError(
+        "Location search failed. Both search services "
+        "could not find this location. Please try again later "
+        "or enter another Chennai locality."
+    )
 
 
 
